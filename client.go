@@ -183,6 +183,14 @@ func WithReconnectInterval(d time.Duration) ClientOption {
 type Client struct {
 	mu sync.Mutex
 
+	// reloadMu serializes the code paths that replace the connection (config
+	// reload and the degraded-mode retry in Run). Both wait for the new
+	// connection to become Ready, which is slow, so they must not run under mu:
+	// every RPC through Conn() and Health() take mu and would stall behind the
+	// wait. reloadMu is never taken by a reader; mu is held only for local work
+	// and the final pointer swap.
+	reloadMu sync.Mutex
+
 	configSource string
 	configPath   string
 	srcEnvPrefix string
@@ -441,28 +449,43 @@ func (c *Client) dialTarget() string {
 
 // tryReconnect dials once. Callers must not hold c.mu. A failed attempt
 // leaves the previous connection (often nil) in place.
+//
+// The wait for Ready runs without c.mu, so RPCs and Health keep answering
+// ("not connected") instead of queueing behind the wait.
 func (c *Client) tryReconnect(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.initialized || !c.degradedMode || c.conn != nil {
+		c.mu.Unlock()
 		return
 	}
-	conn, err := c.dialLocked()
+	spec := c.dialSpecLocked()
+	c.mu.Unlock()
+
+	conn, err := spec.dial()
 	if err != nil {
 		c.connectFailures.Add(1)
-		c.logger.Error("cf_grpc: DegradedMode reconnect dial failed", "err", err, "target", c.target)
+		c.logger.Error("cf_grpc: DegradedMode reconnect dial failed", "err", err, "target", spec.target)
 		return
 	}
-	if err := c.waitReadyLocked(ctx, conn); err != nil {
+	if err := spec.waitReady(ctx, conn); err != nil {
 		_ = conn.Close()
 		c.connectFailures.Add(1)
-		c.logger.Error("cf_grpc: DegradedMode reconnect failed", "err", err, "target", c.target)
+		c.logger.Error("cf_grpc: DegradedMode reconnect failed", "err", err, "target", spec.target)
 		return
 	}
-	if ctx.Err() != nil || !c.initialized || c.conn != nil {
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return
+	}
+	c.mu.Lock()
+	if !c.initialized || c.conn != nil {
+		c.mu.Unlock()
 		_ = conn.Close()
 		return
 	}
@@ -470,7 +493,8 @@ func (c *Client) tryReconnect(ctx context.Context) {
 	c.liveConnected.Store(true)
 	c.degradedUnreachable.Store(false)
 	c.reconnects.Add(1)
-	c.logger.Info("cf_grpc: client reconnected", "target", c.target)
+	c.mu.Unlock()
+	c.logger.Info("cf_grpc: client reconnected", "target", spec.target)
 }
 
 // Conn returns a stable grpc.ClientConnInterface that always forwards to the
@@ -488,6 +512,11 @@ func (c *Client) UnderlyingConn() *grpc.ClientConn {
 }
 
 // OnConfigReload implements cf.ConfigReloader. Failed redial keeps last-good.
+//
+// Locking: mu is held only to apply the new settings and to swap the
+// connection pointer. Waiting for the new connection to become Ready can take
+// up to connect_timeout_sec, so it runs without mu; RPCs through Conn() and
+// Health() keep using the previous connection in the meantime.
 func (c *Client) OnConfigReload(source string, cfg any) {
 	if source != c.configSource {
 		return
@@ -497,9 +526,12 @@ func (c *Client) OnConfigReload(source string, cfg any) {
 		c.logger.Error("cf_grpc: client config reload rejected", "source", source, "type", fmt.Sprintf("%T", cfg))
 		return
 	}
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.initialized {
+		c.mu.Unlock()
 		return
 	}
 	prevTarget := c.target
@@ -508,22 +540,34 @@ func (c *Client) OnConfigReload(source string, cfg any) {
 	if strings.TrimSpace(c.target) == "" {
 		c.logger.Error("cf_grpc: client reload ignored; empty target", "source", source)
 		c.target = prevTarget
+		c.mu.Unlock()
 		return
 	}
-	conn, err := c.dialLocked()
+	spec := c.dialSpecLocked()
+	c.mu.Unlock()
+
+	conn, err := spec.dial()
 	if err != nil {
 		c.connectFailures.Add(1)
-		c.logger.Error("cf_grpc: client reload dial failed; keeping last-good", "err", err, "target", c.target)
-		c.target = prevTarget
+		c.logger.Error("cf_grpc: client reload dial failed; keeping last-good", "err", err, "target", spec.target)
+		c.restoreTarget(prevTarget)
 		return
 	}
-	waitCtx, cancel := context.WithTimeout(context.Background(), c.connectTimeout)
-	defer cancel()
-	if err := c.waitReadyLocked(waitCtx, conn); err != nil {
+	waitCtx, cancel := context.WithTimeout(context.Background(), spec.connectTimeout)
+	err = spec.waitReady(waitCtx, conn)
+	cancel()
+	if err != nil {
 		_ = conn.Close()
 		c.connectFailures.Add(1)
-		c.logger.Error("cf_grpc: client reload ready wait failed; keeping last-good", "err", err, "target", c.target)
-		c.target = prevTarget
+		c.logger.Error("cf_grpc: client reload ready wait failed; keeping last-good", "err", err, "target", spec.target)
+		c.restoreTarget(prevTarget)
+		return
+	}
+
+	c.mu.Lock()
+	if !c.initialized {
+		c.mu.Unlock()
+		_ = conn.Close() // shut down while we were waiting; nothing to swap into
 		return
 	}
 	old := c.conn
@@ -531,10 +575,18 @@ func (c *Client) OnConfigReload(source string, cfg any) {
 	c.liveConnected.Store(true)
 	c.degradedUnreachable.Store(false)
 	c.reconnects.Add(1)
+	c.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
 	}
-	c.logger.Info("cf_grpc: client reloaded", "source", source, "target", c.target)
+	c.logger.Info("cf_grpc: client reloaded", "source", source, "target", spec.target)
+}
+
+// restoreTarget puts back the last-good target after a failed redial.
+func (c *Client) restoreTarget(prev string) {
+	c.mu.Lock()
+	c.target = prev
+	c.mu.Unlock()
 }
 
 // Health implements cf.HealthProvider.
@@ -559,7 +611,10 @@ func (c *Client) Health(ctx context.Context) error {
 
 // Metrics implements cf_observability.MetricsProvider.
 func (c *Client) Metrics() []cf_observability.Metric {
-	if !c.initialized {
+	c.mu.Lock()
+	initialized := c.initialized
+	c.mu.Unlock()
+	if !initialized {
 		return nil
 	}
 	connected := 0.0
@@ -589,14 +644,16 @@ func (c *Client) Metrics() []cf_observability.Metric {
 func (c *Client) Shutdown(ctx context.Context) error {
 	_ = ctx
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.conn != nil {
-		_ = c.conn.Close()
-		c.conn = nil
-	}
+	conn := c.conn
+	c.conn = nil
 	c.liveConnected.Store(false)
 	c.initialized = false
 	c.unsubscribeLogs()
+	c.mu.Unlock()
+	// Closed outside mu so a slow close never blocks readers.
+	if conn != nil {
+		_ = conn.Close()
+	}
 	return nil
 }
 
@@ -677,43 +734,88 @@ func (c *Client) applyClientConfig(cfg ClientConfig) {
 	}
 }
 
+// dialSpec is a snapshot of every setting a dial reads. It is taken under
+// c.mu so the dial and the wait for Ready can run without the lock.
+type dialSpec struct {
+	target                string
+	insecure              bool
+	connectTimeout        time.Duration
+	keepaliveTime         time.Duration
+	keepaliveTimeout      time.Duration
+	tlsCAFile             string
+	tlsCertFile           string
+	tlsKeyFile            string
+	tlsServerName         string
+	tlsInsecureSkipVerify bool
+}
+
+// dialSpecLocked snapshots the dial settings. Callers must hold c.mu.
+func (c *Client) dialSpecLocked() dialSpec {
+	return dialSpec{
+		target:                c.target,
+		insecure:              c.insecure,
+		connectTimeout:        c.connectTimeout,
+		keepaliveTime:         c.keepaliveTime,
+		keepaliveTimeout:      c.keepaliveTimeout,
+		tlsCAFile:             c.tlsCAFile,
+		tlsCertFile:           c.tlsCertFile,
+		tlsKeyFile:            c.tlsKeyFile,
+		tlsServerName:         c.tlsServerName,
+		tlsInsecureSkipVerify: c.tlsInsecureSkipVerify,
+	}
+}
+
+// dialLocked is used by Init, which holds c.mu for the whole startup.
 func (c *Client) dialLocked() (*grpc.ClientConn, error) {
-	creds, err := c.transportCredentials()
+	return c.dialSpecLocked().dial()
+}
+
+// waitReadyLocked is used by Init, which holds c.mu for the whole startup.
+func (c *Client) waitReadyLocked(ctx context.Context, conn *grpc.ClientConn) error {
+	return c.dialSpecLocked().waitReady(ctx, conn)
+}
+
+// dial builds the client connection. It does not wait for Ready; it reads TLS
+// files when TLS is on. No lock is needed.
+func (s dialSpec) dial() (*grpc.ClientConn, error) {
+	creds, err := s.transportCredentials()
 	if err != nil {
 		return nil, err
 	}
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(creds),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                c.keepaliveTime,
-			Timeout:             c.keepaliveTimeout,
+			Time:                s.keepaliveTime,
+			Timeout:             s.keepaliveTimeout,
 			PermitWithoutStream: true,
 		}),
 	}
-	conn, err := grpc.NewClient(c.target, opts...)
+	conn, err := grpc.NewClient(s.target, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("cf_grpc: dial %s: %w", c.target, err)
+		return nil, fmt.Errorf("cf_grpc: dial %s: %w", s.target, err)
 	}
 	return conn, nil
 }
 
-func (c *Client) transportCredentials() (credentials.TransportCredentials, error) {
-	hasTLSFiles := c.tlsCAFile != "" || c.tlsCertFile != "" || c.tlsKeyFile != ""
-	if c.insecure {
+func (s dialSpec) transportCredentials() (credentials.TransportCredentials, error) {
+	hasTLSFiles := s.tlsCAFile != "" || s.tlsCertFile != "" || s.tlsKeyFile != ""
+	if s.insecure {
 		if hasTLSFiles {
 			return nil, errors.New("cf_grpc: insecure true cannot be combined with TLS files; set insecure: false")
 		}
 		return insecure.NewCredentials(), nil
 	}
-	cfg, err := buildClientTLSConfig(c.tlsCAFile, c.tlsCertFile, c.tlsKeyFile, c.tlsServerName, c.tlsInsecureSkipVerify)
+	cfg, err := buildClientTLSConfig(s.tlsCAFile, s.tlsCertFile, s.tlsKeyFile, s.tlsServerName, s.tlsInsecureSkipVerify)
 	if err != nil {
 		return nil, err
 	}
 	return credentials.NewTLS(cfg), nil
 }
 
-func (c *Client) waitReadyLocked(ctx context.Context, conn *grpc.ClientConn) error {
-	timeout := c.connectTimeout
+// waitReady blocks until conn is Ready, ctx ends, or connectTimeout passes.
+// Do not call it with c.mu held outside Init.
+func (s dialSpec) waitReady(ctx context.Context, conn *grpc.ClientConn) error {
+	timeout := s.connectTimeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -729,7 +831,7 @@ func (c *Client) waitReadyLocked(ctx context.Context, conn *grpc.ClientConn) err
 			return errors.New("cf_grpc: connection shut down while waiting for Ready")
 		}
 		if !conn.WaitForStateChange(waitCtx, state) {
-			return fmt.Errorf("cf_grpc: timed out waiting for Ready on %s (last state %s)", c.target, state)
+			return fmt.Errorf("cf_grpc: timed out waiting for Ready on %s (last state %s)", s.target, state)
 		}
 	}
 }
