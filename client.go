@@ -513,10 +513,13 @@ func (c *Client) UnderlyingConn() *grpc.ClientConn {
 
 // OnConfigReload implements cf.ConfigReloader. Failed redial keeps last-good.
 //
-// Locking: mu is held only to apply the new settings and to swap the
-// connection pointer. Waiting for the new connection to become Ready can take
-// up to connect_timeout_sec, so it runs without mu; RPCs through Conn() and
-// Health() keep using the previous connection in the meantime.
+// Locking: mu is held only to read the current settings and to commit the new
+// ones together with the connection pointer. Waiting for the new connection to
+// become Ready can take up to connect_timeout_sec, so it runs without mu; RPCs
+// through Conn() and Health() keep using the previous connection in the
+// meantime. The candidate settings are not written until that wait succeeds, so
+// a rejected reload cannot leave insecure, TLS or DegradedMode behind for the
+// next retry.
 func (c *Client) OnConfigReload(source string, cfg any) {
 	if source != c.configSource {
 		return
@@ -534,33 +537,26 @@ func (c *Client) OnConfigReload(source string, cfg any) {
 		c.mu.Unlock()
 		return
 	}
-	prevTarget := c.target
-	c.applyClientConfig(*loaded)
-	c.screamTLSInsecureLocked()
-	if strings.TrimSpace(c.target) == "" {
+	next := c.runtimeSettingsLocked().applied(*loaded)
+	c.mu.Unlock()
+	if strings.TrimSpace(next.spec.target) == "" {
 		c.logger.Error("cf_grpc: client reload ignored; empty target", "source", source)
-		c.target = prevTarget
-		c.mu.Unlock()
 		return
 	}
-	spec := c.dialSpecLocked()
-	c.mu.Unlock()
 
-	conn, err := spec.dial()
+	conn, err := next.spec.dial()
 	if err != nil {
 		c.connectFailures.Add(1)
-		c.logger.Error("cf_grpc: client reload dial failed; keeping last-good", "err", err, "target", spec.target)
-		c.restoreTarget(prevTarget)
+		c.logger.Error("cf_grpc: client reload dial failed; keeping last-good", "err", err, "target", next.spec.target)
 		return
 	}
-	waitCtx, cancel := context.WithTimeout(context.Background(), spec.connectTimeout)
-	err = spec.waitReady(waitCtx, conn)
+	waitCtx, cancel := context.WithTimeout(context.Background(), next.spec.connectTimeout)
+	err = next.spec.waitReady(waitCtx, conn)
 	cancel()
 	if err != nil {
 		_ = conn.Close()
 		c.connectFailures.Add(1)
-		c.logger.Error("cf_grpc: client reload ready wait failed; keeping last-good", "err", err, "target", spec.target)
-		c.restoreTarget(prevTarget)
+		c.logger.Error("cf_grpc: client reload ready wait failed; keeping last-good", "err", err, "target", next.spec.target)
 		return
 	}
 
@@ -570,6 +566,8 @@ func (c *Client) OnConfigReload(source string, cfg any) {
 		_ = conn.Close() // shut down while we were waiting; nothing to swap into
 		return
 	}
+	c.commitRuntimeSettingsLocked(next)
+	c.screamTLSInsecureLocked()
 	old := c.conn
 	c.conn = conn
 	c.liveConnected.Store(true)
@@ -579,14 +577,7 @@ func (c *Client) OnConfigReload(source string, cfg any) {
 	if old != nil {
 		_ = old.Close()
 	}
-	c.logger.Info("cf_grpc: client reloaded", "source", source, "target", spec.target)
-}
-
-// restoreTarget puts back the last-good target after a failed redial.
-func (c *Client) restoreTarget(prev string) {
-	c.mu.Lock()
-	c.target = prev
-	c.mu.Unlock()
+	c.logger.Info("cf_grpc: client reloaded", "source", source, "target", next.spec.target)
 }
 
 // Health implements cf.HealthProvider.
@@ -691,47 +682,94 @@ func (c *Client) applyClientConfigFromSource() error {
 }
 
 func (c *Client) applyClientConfig(cfg ClientConfig) {
+	c.commitRuntimeSettingsLocked(c.runtimeSettingsLocked().applied(cfg))
+}
+
+// runtimeSettings is every setting a reload can change. A reload overlays the
+// incoming config onto a copy and dials from that copy. The copy is committed
+// only together with the connection it produced, so a rejected reload changes
+// nothing.
+type runtimeSettings struct {
+	spec               dialSpec
+	degradedMode       bool
+	healthWhenDegraded string
+	reconnectInterval  time.Duration
+}
+
+// runtimeSettingsLocked snapshots the committed settings. Callers hold c.mu,
+// or call it from New before the client is shared.
+func (c *Client) runtimeSettingsLocked() runtimeSettings {
+	return runtimeSettings{
+		spec:               c.dialSpecLocked(),
+		degradedMode:       c.degradedMode,
+		healthWhenDegraded: c.healthWhenDegraded,
+		reconnectInterval:  c.reconnectInterval,
+	}
+}
+
+// commitRuntimeSettingsLocked writes s. Callers hold c.mu for writing.
+func (c *Client) commitRuntimeSettingsLocked(s runtimeSettings) {
+	c.target = s.spec.target
+	c.insecure = s.spec.insecure
+	c.connectTimeout = s.spec.connectTimeout
+	c.keepaliveTime = s.spec.keepaliveTime
+	c.keepaliveTimeout = s.spec.keepaliveTimeout
+	c.tlsCAFile = s.spec.tlsCAFile
+	c.tlsCertFile = s.spec.tlsCertFile
+	c.tlsKeyFile = s.spec.tlsKeyFile
+	c.tlsServerName = s.spec.tlsServerName
+	c.tlsInsecureSkipVerify = s.spec.tlsInsecureSkipVerify
+	c.degradedMode = s.degradedMode
+	c.healthWhenDegraded = s.healthWhenDegraded
+	c.reconnectInterval = s.reconnectInterval
+}
+
+// applied returns s with cfg overlaid. s is not changed. Same rules as before:
+// an empty string keeps the current value, cert and key move together, and TLS
+// files without an explicit insecure switch force a secure dial.
+func (s runtimeSettings) applied(cfg ClientConfig) runtimeSettings {
 	if cfg.Target != "" {
-		c.target = cfg.Target
+		s.spec.target = cfg.Target
 	}
 	if cfg.Insecure != nil {
-		c.insecure = *cfg.Insecure
+		s.spec.insecure = *cfg.Insecure
 	}
 	if cfg.ConnectTimeoutSec != nil {
-		c.connectTimeout = time.Duration(*cfg.ConnectTimeoutSec * float64(time.Second))
+		s.spec.connectTimeout = time.Duration(*cfg.ConnectTimeoutSec * float64(time.Second))
 	}
 	if cfg.KeepaliveTimeSec != nil {
-		c.keepaliveTime = time.Duration(*cfg.KeepaliveTimeSec * float64(time.Second))
+		s.spec.keepaliveTime = time.Duration(*cfg.KeepaliveTimeSec * float64(time.Second))
 	}
 	if cfg.KeepaliveTimeoutSec != nil {
-		c.keepaliveTimeout = time.Duration(*cfg.KeepaliveTimeoutSec * float64(time.Second))
+		s.spec.keepaliveTimeout = time.Duration(*cfg.KeepaliveTimeoutSec * float64(time.Second))
 	}
 	if cfg.DegradedMode != nil {
-		c.degradedMode = *cfg.DegradedMode
+		s.degradedMode = *cfg.DegradedMode
 	}
 	if cfg.HealthWhenDegraded != "" {
-		c.healthWhenDegraded = normalizeHealthWhenDegraded(cfg.HealthWhenDegraded)
+		s.healthWhenDegraded = normalizeHealthWhenDegraded(cfg.HealthWhenDegraded)
 	}
 	if cfg.ReconnectIntervalSec != nil {
-		c.reconnectInterval = time.Duration(*cfg.ReconnectIntervalSec * float64(time.Second))
+		s.reconnectInterval = time.Duration(*cfg.ReconnectIntervalSec * float64(time.Second))
 	}
 	if cfg.TLSCAFile != "" {
-		c.tlsCAFile = cfg.TLSCAFile
+		s.spec.tlsCAFile = cfg.TLSCAFile
 	}
 	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
-		c.tlsCertFile = cfg.TLSCertFile
-		c.tlsKeyFile = cfg.TLSKeyFile
+		s.spec.tlsCertFile = cfg.TLSCertFile
+		s.spec.tlsKeyFile = cfg.TLSKeyFile
 	}
 	if cfg.TLSServerName != "" {
-		c.tlsServerName = cfg.TLSServerName
+		s.spec.tlsServerName = cfg.TLSServerName
 	}
 	if cfg.TLSInsecureSkipVerify != nil {
-		c.tlsInsecureSkipVerify = *cfg.TLSInsecureSkipVerify
+		s.spec.tlsInsecureSkipVerify = *cfg.TLSInsecureSkipVerify
 	}
-	hasTLSFiles := c.tlsCAFile != "" || c.tlsCertFile != "" || c.tlsKeyFile != ""
+	hasTLSFiles := s.spec.tlsCAFile != "" || s.spec.tlsCertFile != "" || s.spec.tlsKeyFile != ""
 	if hasTLSFiles && cfg.Insecure == nil {
-		c.insecure = false
+		s.spec.insecure = false
 	}
+	return s
 }
 
 // dialSpec is a snapshot of every setting a dial reads. It is taken under
