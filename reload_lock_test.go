@@ -430,3 +430,162 @@ func TestConcurrentReloadsAndReaders(t *testing.T) {
 		t.Fatalf("RPC after reload storm: %v", err)
 	}
 }
+
+// committedSettings is every field a reload can change.
+type committedSettings struct {
+	target                 string
+	insecure               bool
+	skipVerify             bool
+	degraded               bool
+	health                 string
+	connect                time.Duration
+	reconnect              time.Duration
+	keepaliveTime          time.Duration
+	keepaliveTimeout       time.Duration
+	tlsCA, tlsCert, tlsKey string
+	tlsServerName          string
+}
+
+func (c *Client) committedSettings() committedSettings {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return committedSettings{
+		target: c.target, insecure: c.insecure, skipVerify: c.tlsInsecureSkipVerify,
+		degraded: c.degradedMode, health: c.healthWhenDegraded,
+		connect: c.connectTimeout, reconnect: c.reconnectInterval,
+		keepaliveTime: c.keepaliveTime, keepaliveTimeout: c.keepaliveTimeout,
+		tlsCA: c.tlsCAFile, tlsCert: c.tlsCertFile, tlsKey: c.tlsKeyFile,
+		tlsServerName: c.tlsServerName,
+	}
+}
+
+func skipVerifyGauge(t *testing.T, cli *Client) float64 {
+	t.Helper()
+	for _, m := range cli.Metrics() {
+		if m.Name == "grpc_client_tls_insecure_skip_verify" {
+			return m.Value
+		}
+	}
+	t.Fatal("grpc_client_tls_insecure_skip_verify missing")
+	return 0
+}
+
+// A reload that never becomes Ready is rejected, and a rejected reload must
+// change nothing. The old code applied insecure, TLS, DegradedMode and the
+// timeouts before dialing and only put the target back, so the next retry
+// would have dialed with settings the operator never got.
+func TestRejectedReloadChangesNothing(t *testing.T) {
+	a := startPeer(t, false)
+	cli := newReloadClient(t, a.target)
+	before := cli.committedSettings()
+	oldConn := cli.UnderlyingConn()
+
+	insecure, skip, degraded := false, true, true
+	timeout, interval := 0.4, 1.0
+	cli.OnConfigReload(reloadSource, &ClientConfig{
+		Target:                closedTarget(t),
+		Insecure:              &insecure,
+		TLSInsecureSkipVerify: &skip,
+		DegradedMode:          &degraded,
+		HealthWhenDegraded:    "ready",
+		ConnectTimeoutSec:     &timeout,
+		ReconnectIntervalSec:  &interval,
+		TLSCAFile:             "/no/such/ca.pem",
+		TLSServerName:         "not-the-peer",
+	})
+
+	if got := cli.committedSettings(); got != before {
+		t.Fatalf("rejected reload changed settings:\n got %+v\nwant %+v", got, before)
+	}
+	if cli.UnderlyingConn() != oldConn {
+		t.Fatal("rejected reload replaced the connection")
+	}
+	if got := skipVerifyGauge(t, cli); got != 0 {
+		t.Fatalf("skip-verify gauge = %v after a rejected reload, want 0", got)
+	}
+	if got := cli.connectFailures.Load(); got != 1 {
+		t.Fatalf("connectFailures = %d, want 1", got)
+	}
+	if err := check(cli); err != nil {
+		t.Fatalf("RPC after rejected reload: %v", err)
+	}
+}
+
+// Same contract for the other failure: the peer accepts nothing, so the wait
+// for Ready times out. That path used to put only the target back.
+func TestRejectedReloadAfterTimeoutChangesNothing(t *testing.T) {
+	a := startPeer(t, false)
+	cli := newReloadClient(t, a.target)
+	before := cli.committedSettings()
+	oldConn := cli.UnderlyingConn()
+
+	degraded := true
+	timeout := 0.4
+	cli.OnConfigReload(reloadSource, &ClientConfig{
+		Target:               closedTarget(t),
+		DegradedMode:         &degraded,
+		HealthWhenDegraded:   "ready",
+		ConnectTimeoutSec:    &timeout,
+		ReconnectIntervalSec: floatPtr(1),
+	})
+
+	if got := cli.committedSettings(); got != before {
+		t.Fatalf("timed-out reload changed settings:\n got %+v\nwant %+v", got, before)
+	}
+	if cli.UnderlyingConn() != oldConn {
+		t.Fatal("timed-out reload replaced the connection")
+	}
+}
+
+func floatPtr(f float64) *float64 { return &f }
+
+// A blank target is not a dial target. The reload is ignored and the other
+// fields in the same payload are not applied either.
+func TestBlankTargetReloadChangesNothing(t *testing.T) {
+	a := startPeer(t, false)
+	cli := newReloadClient(t, a.target)
+	before := cli.committedSettings()
+
+	degraded := true
+	cli.OnConfigReload(reloadSource, &ClientConfig{Target: "   ", DegradedMode: &degraded, HealthWhenDegraded: "ready"})
+
+	if got := cli.committedSettings(); got != before {
+		t.Fatalf("blank-target reload changed settings:\n got %+v\nwant %+v", got, before)
+	}
+	if got := cli.connectFailures.Load(); got != 0 {
+		t.Fatalf("connectFailures = %d, want 0", got)
+	}
+}
+
+// The same settings are committed when the reload succeeds, together with the
+// connection that was dialed from them.
+func TestAcceptedReloadCommitsSettings(t *testing.T) {
+	a := startPeer(t, false)
+	b := startPeer(t, false)
+	cli := newReloadClient(t, a.target)
+	oldConn := cli.UnderlyingConn()
+
+	degraded := true
+	timeout, interval := 4.0, 2.0
+	cli.OnConfigReload(reloadSource, &ClientConfig{
+		Target:               b.target,
+		DegradedMode:         &degraded,
+		HealthWhenDegraded:   "ready",
+		ConnectTimeoutSec:    &timeout,
+		ReconnectIntervalSec: &interval,
+	})
+
+	got := cli.committedSettings()
+	if got.target != b.target || !got.degraded || got.health != "ready" || got.connect != 4*time.Second || got.reconnect != 2*time.Second {
+		t.Fatalf("accepted reload did not commit settings: %+v", got)
+	}
+	if !got.insecure || got.skipVerify {
+		t.Fatalf("accepted reload changed TLS settings it was not given: %+v", got)
+	}
+	if conn := cli.UnderlyingConn(); conn == nil || conn == oldConn {
+		t.Fatal("accepted reload did not install the new connection")
+	}
+	if err := check(cli); err != nil {
+		t.Fatalf("RPC after accepted reload: %v", err)
+	}
+}
